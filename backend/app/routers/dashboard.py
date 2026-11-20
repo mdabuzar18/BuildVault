@@ -26,21 +26,25 @@ def get_dashboard_stats(
     
     security_findings_total = db.query(SecurityFinding).count()
 
-    # Uploads over last 7 days
+    # Uploads over last 7 days ending TODAY (inclusive)
     now = datetime.now(timezone.utc)
-    seven_days_ago = now - timedelta(days=7)
+    seven_days_ago = now - timedelta(days=6)
     
-    # Generate daily buckets
+    # Generate daily buckets for past 7 days (now - 6 days ... now)
     uploads_map = {}
-    for i in range(7):
-        day_date = (seven_days_ago + timedelta(days=i)).strftime("%b %d")
+    for i in range(6, -1, -1):
+        day_date = (now - timedelta(days=i)).strftime("%b %d")
         uploads_map[day_date] = 0
 
-    recent_arts = db.query(Artifact).filter(Artifact.created_at >= seven_days_ago).all()
-    for a in recent_arts:
-        day_key = a.created_at.strftime("%b %d")
-        if day_key in uploads_map:
-            uploads_map[day_key] += 1
+    all_arts = db.query(Artifact).all()
+    for a in all_arts:
+        if a.created_at:
+            c_at = a.created_at
+            if c_at.tzinfo is None:
+                c_at = c_at.replace(tzinfo=timezone.utc)
+            day_key = c_at.strftime("%b %d")
+            if day_key in uploads_map:
+                uploads_map[day_key] += 1
 
     uploads_over_time = [{"date": k, "count": v} for k, v in uploads_map.items()]
 

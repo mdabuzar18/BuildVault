@@ -143,6 +143,8 @@ def seed_database(force: bool = False):
         art1_sha = storage_service.compute_file_sha256(str(art1_file))
         art1_size = art1_file.stat().st_size
 
+        now_time = datetime.now(timezone.utc)
+
         artifact1 = Artifact(
             project_id=p_gateway.id,
             name="vault-gateway",
@@ -159,6 +161,7 @@ def seed_database(force: bool = False):
             commit_sha="a7b4f91c3e028d7b1a92e476c52a91f4b82d3e1a",
             branch="main",
             ci_source="github_actions",
+            created_at=now_time - timedelta(days=4),
             release_notes="Production release with optimized HTTP/2 proxy streaming and zero latency routing."
         )
         db.add(artifact1)
@@ -247,6 +250,7 @@ def seed_database(force: bool = False):
             commit_sha="c9d8e7f6a5b43210fe98dcba76543210fedcba98",
             branch="staging",
             ci_source="local_runner",
+            created_at=now_time - timedelta(days=2),
             release_notes="Staging release candidate with WebAuthn and passkey support."
         )
         db.add(artifact2)
@@ -287,6 +291,7 @@ def seed_database(force: bool = False):
             commit_sha="55a4b3c2d1e0f98a7b6c5d4e3f2a1b0c9d8e7f6a",
             branch="master",
             ci_source="manual",
+            created_at=now_time,
             release_notes="Nightly developer build of telemetry pipeline."
         )
         db.add(artifact3)
