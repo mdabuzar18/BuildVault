@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+"""
+BuildVault Developer CLI (bv)
+A lightweight, zero-external-dependency CLI client for BuildVault.
+Interacts with BuildVault API for artifact registration, integrity verification,
+SBOM generation, security scanning, and policy-driven promotions.
+"""
+
+import sys
+import os
+import json
+import argparse
+import hashlib
+import urllib.request
+import urllib.error
+import urllib.parse
+from pathlib import Path
+from typing import Optional, Dict, Any, Tuple
+
+CONFIG_DIR = Path.home() / ".buildvault"
+CONFIG_FILE = CONFIG_DIR / "config.json"
+
+# ANSI color codes
+CYAN = "\033[96m"
+GREEN = "\033[92m"
+YELLOW = "\033[93m"
+RED = "\033[91m"
+MAGENTA = "\033[95m"
+BOLD = "\033[1m"
+DIM = "\033[2m"
+RESET = "\033[0m"
+
+
+def load_config() -> Dict[str, Any]:
+    if CONFIG_FILE.exists():
+        try:
+            with open(CONFIG_FILE, "r") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {"api_url": "http://localhost:8000", "token": None, "username": None}
+
+
+def save_config(cfg: Dict[str, Any]):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    with open(CONFIG_FILE, "w") as f:
+        json.dump(cfg, f, indent=2)
+
+
+def get_headers(cfg: Dict[str, Any]) -> Dict[str, str]:
+    headers = {"Accept": "application/json"}
+    if cfg.get("token"):
+        headers["Authorization"] = f"Bearer {cfg['token']}"
+    return headers
+
+
+def api_request(method: str, endpoint: str, data: Optional[Dict[str, Any]] = None, cfg: Optional[Dict[str, Any]] = None) -> Tuple[int, Any]:
+    if cfg is None:
+        cfg = load_config()
+    url = f"{cfg.get('api_url', 'http://localhost:8000').rstrip('/')}{endpoint}"
+    headers = get_headers(cfg)
+    
+    encoded_data = None
+    if data is not None:
+        encoded_data = json.dumps(data).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    req = urllib.request.Request(url, data=encoded_data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req) as resp:
+            body = resp.read().decode("utf-8")
+            try:
+                return resp.status, json.loads(body)
+            except Exception:
+                return resp.status, body
+    except urllib.error.HTTPError as e:
+        error_body = e.read().decode("utf-8")
+        try:
+            return e.code, json.loads(error_body)
+        except Exception:
+            return e.code, error_body
+    except Exception as e:
+        print(f"{RED}Network error connecting to {url}: {e}{RESET}", file=sys.stderr)
+        sys.exit(1)
+
+
+def upload_multipart(endpoint: str, file_path: str, fields: Dict[str, str], cfg: Optional[Dict[str, Any]] = None) -> Tuple[int, Any]:
+    if cfg is None:
+        cfg = load_config()
+    url = f"{cfg.get('api_url', 'http://localhost:8000').rstrip('/')}{endpoint}"
+    
+    boundary = "----BuildVaultBoundary" + hashlib.md5(os.urandom(16)).hexdigest()
+    body = bytearray()
+    
+    for k, v in fields.items():
+        body.extend(f"--{boundary}\r\n".encode("utf-8"))
+        body.extend(f'Content-Disposition: form-data; name="{k}"\r\n\r\n'.encode("utf-8"))
+        body.extend(f"{v}\r\n".encode("utf-8"))
+
+    filename = os.path.basename(file_path)
+    body.extend(f"--{boundary}\r\n".encode("utf-8"))
+    body.extend(f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'.encode("utf-8"))
+    body.extend(b"Content-Type: application/octet-stream\r\n\r\n")
+    
+    with open(file_path, "rb") as f:
+        body.extend(f.read())
+    body.extend(b"\r\n")
+    body.extend(f"--{boundary}--\r\n".encode("utf-8"))
+
+    headers = get_headers(cfg)
+    headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
+    
+    req = urllib.request.Request(url, data=bytes(body), headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req) as resp:
+            resp_body = resp.read().decode("utf-8")
+            return resp.status, json.loads(resp_body)
+    except urllib.error.HTTPError as e:
+        error_body = e.read().decode("utf-8")
+        try:
+            return e.code, json.loads(error_body)
+        except Exception:
+            return e.code, error_body
+
+
+def cmd_login(args):
+    cfg = load_config()
+    if args.url:
+        cfg["api_url"] = args.url
+    
+    username = args.username or input(f"{BOLD}Username:{RESET} ")
+    import getpass
+    password = args.password or getpass.getpass(f"{BOLD}Password:{RESET} ")
+    
+    url = f"{cfg.get('api_url', 'http://localhost:8000').rstrip('/')}/api/auth/token"
+    data = urllib.parse.urlencode({"username": username, "password": password}).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/x-www-form-urlencoded"}, method="POST")
+    
+    try:
+        with urllib.request.urlopen(req) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+            token = payload.get("access_token")
+            cfg["token"] = token
+            cfg["username"] = username
+            save_config(cfg)
+            print(f"{GREEN}{BOLD}✓ Authentication successful!{RESET} Logged in as {CYAN}{username}{RESET} on {cfg['api_url']}")
+    except urllib.error.HTTPError as e:
+        print(f"{RED}{BOLD}✗ Authentication failed (HTTP {e.code}):{RESET} Invalid username or password.")
+        sys.exit(1)
+
+
+def cmd_projects(args):
+    cfg = load_config()
+    if args.action == "list":
+        status, data = api_request("GET", "/api/projects", cfg=cfg)
+        if status != 200:
+            print(f"{RED}Error fetching projects: {data}{RESET}")
+            return
+        
+        print(f"\n{BOLD}{CYAN}BuildVault Registered Projects ({len(data)}){RESET}")
+        print(f"{DIM}{'-' * 80}{RESET}")
+        print(f"{BOLD}{'KEY / NAME':<30} {'DEFAULT BRANCH':<16} {'REPO URL':<34}{RESET}")
+        print(f"{DIM}{'-' * 80}{RESET}")
+        for p in data:
+            key_name = f"{p['name']} ({p.get('key', 'KEY')})"
+            repo = p.get('repo_url') or "N/A"
+            branch = p.get('default_branch') or "main"
+            print(f"{key_name:<30} {branch:<16} {repo:<34}")
+        print()
+    elif args.action == "create":
+        payload = {
+            "name": args.name,
+            "key": args.key or args.name.upper()[:6],
+            "description": args.desc or "",
+            "repo_url": args.repo or "",
+            "default_branch": args.branch or "main",
+        }
+        status, data = api_request("POST", "/api/projects", data=payload, cfg=cfg)
+        if status in (200, 201):
+            print(f"{GREEN}{BOLD}✓ Project created successfully:{RESET} ID {CYAN}{data.get('id')}{RESET} ({data.get('name')})")
+        else:
+            print(f"{RED}Error creating project: {data}{RESET}")
+
+
+def cmd_artifacts(args):
+    cfg = load_config()
+    if args.action == "list":
+        endpoint = "/api/artifacts"
+        if args.project:
+            endpoint += f"?project_id={args.project}"
+        status, data = api_request("GET", endpoint, cfg=cfg)
+        if status != 200:
+            print(f"{RED}Error fetching artifacts: {data}{RESET}")
+            return
+        
+        print(f"\n{BOLD}{CYAN}BuildVault Artifact Registry ({len(data)} items){RESET}")
+        print(f"{DIM}{'-' * 95}{RESET}")
+        print(f"{BOLD}{'NAME / VERSION':<28} {'TYPE':<8} {'STAGE':<12} {'VERIFIED':<10} {'SHA-256':<35}{RESET}")
+        print(f"{DIM}{'-' * 95}{RESET}")
+        for a in data:
+            name_ver = f"{a['name']} v{a['version']}"
+            stage = a.get('release_stage', 'development')
+            v_status = a.get('verification_status', 'pending')
+            v_color = GREEN if v_status == 'verified' else (RED if v_status == 'failed' else YELLOW)
+            sha_trunc = (a.get('sha256') or '')[:16] + "..."
+            print(f"{name_ver:<28} {a.get('file_type', 'bin'):<8} {stage:<12} {v_color}{v_status:<10}{RESET} {sha_trunc:<35}")
+        print()
+
+    elif args.action == "upload":
+        file_path = args.file
+        if not os.path.exists(file_path):
+            print(f"{RED}File not found: {file_path}{RESET}")
+            return
+        
+        # Calculate local SHA-256
+        sha = hashlib.sha256()
+        with open(file_path, "rb") as f:
+            while chunk := f.read(65536):
+                sha.update(chunk)
+        local_hash = sha.hexdigest()
+        
+        print(f"{DIM}Computing local SHA-256...{RESET} {CYAN}{local_hash}{RESET}")
+        print(f"{DIM}Streaming {os.path.basename(file_path)} to BuildVault...{RESET}")
+        
+        fields = {
+            "project_id": args.project_id,
+            "name": args.name or os.path.basename(file_path).split('.')[0],
+            "version": args.version or "1.0.0",
+        }
+        if args.commit:
+            fields["commit_sha"] = args.commit
+        if args.branch:
+            fields["branch"] = args.branch
+            
+        status, data = upload_multipart("/api/artifacts", file_path, fields, cfg=cfg)
+        if status in (200, 201):
+            server_hash = data.get("sha256")
+            print(f"{GREEN}{BOLD}✓ Artifact Registered & Stored Successfully!{RESET}")
+            print(f"  Artifact ID : {CYAN}{data.get('id')}{RESET}")
+            print(f"  Server SHA  : {GREEN}{server_hash}{RESET}")
+            print(f"  Local SHA   : {GREEN}{local_hash}{RESET}")
+            if server_hash == local_hash:
+                print(f"  Integrity   : {GREEN}{BOLD}MATCHED (100% Verified at Ingestion){RESET}")
+        else:
+            print(f"{RED}Upload failed (HTTP {status}): {data}{RESET}")
+
+    elif args.action == "download":
+        status, data = api_request("GET", f"/api/artifacts/{args.id}", cfg=cfg)
+        if status != 200:
+            print(f"{RED}Artifact not found: {data}{RESET}")
+            return
+        file_name = data.get("file_name", f"artifact_{args.id}.bin")
+        out_path = args.output or file_name
+        
+        url = f"{cfg.get('api_url', 'http://localhost:8000').rstrip('/')}/api/artifacts/{args.id}/download"
+        req = urllib.request.Request(url, headers=get_headers(cfg))
+        try:
+            with urllib.request.urlopen(req) as resp, open(out_path, "wb") as out_f:
+                while chunk := resp.read(65536):
+                    out_f.write(chunk)
+            print(f"{GREEN}{BOLD}✓ Downloaded artifact to {out_path}{RESET}")
+        except Exception as e:
+            print(f"{RED}Download failed: {e}{RESET}")
+
+
+def cmd_verify(args):
+    cfg = load_config()
+    print(f"{DIM}Recalculating SHA-256 of stored physical binary on disk...{RESET}")
+    status, data = api_request("POST", f"/api/integrity/artifacts/{args.id}/verify", cfg=cfg)
+    if status != 200:
+        print(f"{RED}Verification error (HTTP {status}): {data}{RESET}")
+        return
+    
+    orig = data.get("original_sha256", "")
+    calc = data.get("calculated_sha256", "")
+    v_status = data.get("status", "")
+    
+    print(f"\n{BOLD}BuildVault Cryptographic Integrity Report{RESET}")
+    print(f"{DIM}{'=' * 65}{RESET}")
+    print(f"Artifact ID         : {CYAN}{data.get('artifact_id')}{RESET}")
+    print(f"Original SHA-256    : {DIM}{orig}{RESET}")
+    print(f"Recalculated SHA-256: {DIM}{calc}{RESET}")
+    
+    if v_status == "verified":
+        print(f"Status              : {GREEN}{BOLD}VERIFIED (Hashes Match — Binary Untampered){RESET}")
+    else:
+        print(f"Status              : {RED}{BOLD}FAILED (Tampering Detected! Hashes Differ){RESET}")
+    print(f"{DIM}{'=' * 65}{RESET}\n")
+
+
+def cmd_tamper_sim(args):
+    cfg = load_config()
+    print(f"{YELLOW}{BOLD}⚠ SIMULATING SUPPLY-CHAIN ATTACK (1-bit mutation on disk)...{RESET}")
+    status, data = api_request("POST", f"/api/integrity/artifacts/{args.id}/simulate-tamper", cfg=cfg)
+    if status != 200:
+        print(f"{RED}Tamper simulation error: {data}{RESET}")
+        return
+    
+    orig = data.get("original_sha256", "")
+    calc = data.get("calculated_sha256", "")
+    print(f"\n{RED}{BOLD}🚨 Supply-Chain Tampering Injected & Caught!{RESET}")
+    print(f"{DIM}{'-' * 65}{RESET}")
+    print(f"Original Fingerprint: {GREEN}{orig}{RESET}")
+    print(f"Tampered Fingerprint: {RED}{calc}{RESET}")
+    print(f"Status              : {RED}{BOLD}{data.get('status', 'failed').upper()}{RESET}")
+    print(f"Details             : {data.get('details')}")
+    print(f"{DIM}{'-' * 65}{RESET}\n")
+
+
+def cmd_sbom(args):
+    cfg = load_config()
+    if args.generate:
+        print(f"{DIM}Generating CycloneDX 1.5 SBOM...{RESET}")
+        status, data = api_request("POST", f"/api/sbom/artifacts/{args.id}/generate", cfg=cfg)
+    else:
+        status, data = api_request("GET", f"/api/sbom/artifacts/{args.id}", cfg=cfg)
+        
+    if status != 200:
+        print(f"{YELLOW}No SBOM found. Generating one now...{RESET}")
+        status, data = api_request("POST", f"/api/sbom/artifacts/{args.id}/generate", cfg=cfg)
+    
+    if status != 200:
+        print(f"{RED}Failed to retrieve or generate SBOM: {data}{RESET}")
+        return
+    
+    components = data.get("components", [])
+    print(f"\n{BOLD}{CYAN}CycloneDX 1.5 Software Bill of Materials (SBOM){RESET}")
+    print(f"Format: {data.get('format')} | Serial: {data.get('serial_number')}")
+    print(f"Total Components: {BOLD}{len(components)}{RESET}")
+    print(f"{DIM}{'-' * 80}{RESET}")
+    print(f"{BOLD}{'PACKAGE NAME':<35} {'VERSION':<15} {'TYPE':<12} {'LICENSES':<15}{RESET}")
+    print(f"{DIM}{'-' * 80}{RESET}")
+    for c in components[:25]:
+        lics = ", ".join(c.get("licenses", [])) or "N/A"
+        print(f"{c.get('name'):<35} {c.get('version'):<15} {c.get('type'):<12} {lics:<15}")
+    if len(components) > 25:
+        print(f"{DIM}... and {len(components) - 25} more components{RESET}")
+    print()
+    
+    if args.export:
+        with open(args.export, "w") as f:
+            json.dump(data, f, indent=2)
+        print(f"{GREEN}✓ SBOM JSON exported to {args.export}{RESET}")
+
+
+def cmd_promote(args):
+    cfg = load_config()
+    print(f"{DIM}Evaluating release policy gate for promotion to {BOLD}{args.target}{RESET}...{RESET}")
+    payload = {"target_environment": args.target}
+    status, data = api_request("POST", f"/api/releases/{args.id}/promote", data=payload, cfg=cfg)
+    
+    if status in (200, 201):
+        print(f"\n{GREEN}{BOLD}✓ PROMOTION SUCCESSFUL!{RESET}")
+        print(f"  Release ID   : {CYAN}{data.get('id')}{RESET}")
+        print(f"  Environment  : {GREEN}{BOLD}{data.get('environment')}{RESET}")
+        print(f"  Artifact ID  : {data.get('artifact_id')}")
+        print(f"  Policy Status: {GREEN}All release gates passed cleanly{RESET}\n")
+    else:
+        detail = data.get("detail", str(data))
+        print(f"\n{RED}{BOLD}✗ PROMOTION BLOCKED BY RELEASE POLICY GATE{RESET}")
+        print(f"  Target Env   : {args.target}")
+        print(f"  Reason       : {RED}{detail}{RESET}\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="bv",
+        description=f"{BOLD}BuildVault CLI{RESET} — Cryptographic Software Artifact Integrity & Supply-Chain Lifecycle"
+    )
+    subparsers = parser.add_subparsers(dest="command")
+
+    # login
+    p_login = subparsers.add_parser("login", help="Authenticate with BuildVault")
+    p_login.add_argument("--url", help="BuildVault API Base URL (default: http://localhost:8000)")
+    p_login.add_argument("-u", "--username", help="Username")
+    p_login.add_argument("-p", "--password", help="Password")
+
+    # projects
+    p_proj = subparsers.add_parser("projects", help="Manage projects")
+    p_proj_sub = p_proj.add_subparsers(dest="action")
+    p_proj_sub.add_parser("list", help="List all projects")
+    p_pcreate = p_proj_sub.add_parser("create", help="Create new project")
+    p_pcreate.add_argument("--name", required=True, help="Project name")
+    p_pcreate.add_argument("--key", help="Project identifier key")
+    p_pcreate.add_argument("--repo", help="Repository URL")
+    p_pcreate.add_argument("--branch", default="main", help="Default branch")
+    p_pcreate.add_argument("--desc", help="Description")
+
+    # artifacts
+    p_art = subparsers.add_parser("artifacts", help="Manage software artifacts")
+    p_art_sub = p_art.add_subparsers(dest="action")
+    p_art_list = p_art_sub.add_parser("list", help="List artifacts")
+    p_art_list.add_argument("--project", help="Filter by project ID")
+    
+    p_art_up = p_art_sub.add_parser("upload", help="Upload artifact with automatic SHA-256 registration")
+    p_art_up.add_argument("--file", required=True, help="Path to binary file")
+    p_art_up.add_argument("--project-id", required=True, help="Project ID")
+    p_art_up.add_argument("--name", help="Artifact name")
+    p_art_up.add_argument("--version", default="1.0.0", help="Artifact version")
+    p_art_up.add_argument("--commit", help="Git commit SHA")
+    p_art_up.add_argument("--branch", help="Git branch name")
+
+    p_art_down = p_art_sub.add_parser("download", help="Download artifact binary")
+    p_art_down.add_argument("--id", required=True, help="Artifact ID")
+    p_art_down.add_argument("--output", help="Output file path")
+
+    # verify
+    p_ver = subparsers.add_parser("verify", help="Recalculate SHA-256 and verify artifact integrity on disk")
+    p_ver.add_argument("--id", required=True, help="Artifact ID to verify")
+
+    # tamper simulation
+    p_tamp = subparsers.add_parser("tamper-sim", help="Simulate a supply-chain attack (1-bit mutation)")
+    p_tamp.add_argument("--id", required=True, help="Artifact ID to tamper")
+
+    # sbom
+    p_sb = subparsers.add_parser("sbom", help="Inspect or generate CycloneDX 1.5 SBOM")
+    p_sb.add_argument("--id", required=True, help="Artifact ID")
+    p_sb.add_argument("--generate", action="store_true", help="Force regenerate SBOM")
+    p_sb.add_argument("--export", help="Export to JSON file path")
+
+    # promote
+    p_prom = subparsers.add_parser("promote", help="Promote release through policy gate")
+    p_prom.add_argument("--id", required=True, help="Release ID")
+    p_prom.add_argument("--target", required=True, choices=["staging", "production"], help="Target environment")
+
+    args = parser.parse_args()
+    if not args.command:
+        parser.print_help()
+        sys.exit(0)
+
+    if args.command == "login":
+        cmd_login(args)
+    elif args.command == "projects":
+        cmd_projects(args)
+    elif args.command == "artifacts":
+        cmd_artifacts(args)
+    elif args.command == "verify":
+        cmd_verify(args)
+    elif args.command == "tamper-sim":
+        cmd_tamper_sim(args)
+    elif args.command == "sbom":
+        cmd_sbom(args)
+    elif args.command == "promote":
+        cmd_promote(args)
+
+
+if __name__ == "__main__":
+    main()
