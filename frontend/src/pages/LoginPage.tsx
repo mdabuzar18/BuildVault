@@ -25,9 +25,20 @@ export const LoginPage: React.FC = () => {
     }
   };
 
-  const setPresetUser = (u: string, p: string) => {
+  const handleQuickLogin = async (u: string, p: string) => {
     setUsername(u);
     setPassword(p);
+    setLoading(true);
+    setError(null);
+
+    try {
+      await api.login(u, p);
+      navigate('/');
+    } catch (err: any) {
+      setError(err.message || 'Login failed. Please verify credentials.');
+    } finally {
+      setLoading(false);
+    }
   };
 
   return (
@@ -105,24 +116,30 @@ export const LoginPage: React.FC = () => {
           <div className="grid grid-cols-3 gap-2">
             <button
               type="button"
-              onClick={() => setPresetUser('admin', 'Admin123!')}
-              className="py-1.5 px-2 rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] font-medium text-slate-300 hover:text-cyan-400 transition-colors"
+              disabled={loading}
+              onClick={() => handleQuickLogin('admin', 'Admin123!')}
+              className="py-2 px-2 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 hover:border-cyan-500/50 flex flex-col items-center transition-all disabled:opacity-50 group"
             >
-              Admin
+              <span className="text-xs font-semibold text-slate-200 group-hover:text-cyan-400">Admin</span>
+              <span className="text-[10px] text-slate-500 font-mono mt-0.5">Admin123!</span>
             </button>
             <button
               type="button"
-              onClick={() => setPresetUser('developer', 'Dev123!')}
-              className="py-1.5 px-2 rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] font-medium text-slate-300 hover:text-cyan-400 transition-colors"
+              disabled={loading}
+              onClick={() => handleQuickLogin('developer', 'Dev123!')}
+              className="py-2 px-2 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 hover:border-cyan-500/50 flex flex-col items-center transition-all disabled:opacity-50 group"
             >
-              Developer
+              <span className="text-xs font-semibold text-slate-200 group-hover:text-cyan-400">Developer</span>
+              <span className="text-[10px] text-slate-500 font-mono mt-0.5">Dev123!</span>
             </button>
             <button
               type="button"
-              onClick={() => setPresetUser('viewer', 'View123!')}
-              className="py-1.5 px-2 rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] font-medium text-slate-300 hover:text-cyan-400 transition-colors"
+              disabled={loading}
+              onClick={() => handleQuickLogin('viewer', 'View123!')}
+              className="py-2 px-2 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 hover:border-cyan-500/50 flex flex-col items-center transition-all disabled:opacity-50 group"
             >
-              Viewer
+              <span className="text-xs font-semibold text-slate-200 group-hover:text-cyan-400">Viewer</span>
+              <span className="text-[10px] text-slate-500 font-mono mt-0.5">View123!</span>
             </button>
           </div>
         </div>
